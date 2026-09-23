@@ -137,6 +137,9 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
+    /// Whether an open was refused since the locally-initiated stream limit last rose, per
+    /// direction
+    pub(super) streams_blocked: [bool; 2],
     /// Value of `max_data` for which a `DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -185,6 +188,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
+            streams_blocked: [false, false],
             data_blocked_limit: None,
         };
 
@@ -203,6 +207,16 @@ impl StreamsState {
         self.initial_max_stream_data_bidi_remote = params.initial_max_stream_data_bidi_remote;
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
+        // A server may try to open a stream, e.g. to send 0.5-RTT data, before the client's
+        // transport parameters arrive. Wake it as a MAX_STREAMS frame would.
+        for dir in Dir::iter() {
+            if self.streams_blocked[dir as usize]
+                && self.next[dir as usize] < self.max[dir as usize]
+            {
+                self.streams_blocked[dir as usize] = false;
+                self.events.push_back(StreamEvent::Available { dir });
+            }
+        }
         self.received_max_data(params.initial_max_data);
         for i in 0..self.max_remote[Dir::Bi as usize] {
             let id = StreamId::new(!self.side, Dir::Bi, i);
@@ -780,6 +794,7 @@ impl StreamsState {
         let current = &mut self.max[dir as usize];
         if count > *current {
             *current = count;
+            self.streams_blocked[dir as usize] = false;
             self.events.push_back(StreamEvent::Available { dir });
         }
 
