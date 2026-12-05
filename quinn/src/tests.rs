@@ -807,6 +807,64 @@ async fn zero_rtt() {
     endpoint.wait_idle().await;
 }
 
+#[tokio::test]
+async fn zero_rtt_open_uni_after_limit_raised() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let endpoint = factory.endpoint();
+    let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    server_config.transport_config(Arc::new(transport));
+    endpoint.set_server_config(Some(server_config.clone()));
+
+    const MSG: &[u8] = b"one";
+    let endpoint2 = endpoint.clone();
+    tokio::spawn(async move {
+        let connection = endpoint2.accept().await.unwrap().await.unwrap();
+        let mut s = connection.open_uni().await.unwrap();
+        s.write_all(MSG).await.unwrap();
+        s.finish().unwrap();
+        connection.closed().await;
+        let connection = endpoint2.accept().await.unwrap().await.unwrap();
+        connection.closed().await;
+    });
+
+    let connection = endpoint
+        .connect(endpoint.local_addr().unwrap(), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    // Read a 1-RTT message to ensure the server's NewSessionTicket frame has been received
+    let mut stream = connection.accept_uni().await.unwrap();
+    assert_eq!(stream.read_to_end(usize::MAX).await.unwrap(), MSG);
+    connection.close(0u32.into(), b"");
+    drop((stream, connection));
+
+    // Allow unidirectional streams from now on, keeping the TLS config so that the session can
+    // be resumed
+    server_config.transport_config(Arc::new(TransportConfig::default()));
+    endpoint.set_server_config(Some(server_config));
+
+    let connection = endpoint
+        .connect(endpoint.local_addr().unwrap(), "localhost")
+        .unwrap()
+        .into_0rtt()
+        .unwrap_or_else(|_| panic!("missing 0-RTT keys"));
+    // The remembered limit is 0, so this waits for the server's transport parameters. Any later
+    // poll would find the raised limit, so only a wake-up can complete it here.
+    let stream = tokio::select! {
+        biased;
+        _ = sleep(Duration::from_secs(5)) => panic!("open_uni was not woken"),
+        stream = connection.open_uni() => stream.unwrap(),
+    };
+    connection.authenticated().await.unwrap();
+    drop((stream, connection));
+    endpoint.wait_idle().await;
+}
+
 #[test]
 #[cfg_attr(
     any(target_os = "solaris", target_os = "illumos"),
