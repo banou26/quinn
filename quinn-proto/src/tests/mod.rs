@@ -1107,6 +1107,104 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
 }
 
+#[test]
+fn zero_rtt_stream_limit_raised() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    server_config.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server_config.clone());
+    let config = client_config();
+
+    // Establish a connection, remembering a unidirectional stream limit of 0
+    let client_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    // Raise the limit, keeping the TLS config so that the session can be resumed
+    server_config.transport = Arc::new(TransportConfig::default());
+    pair.server
+        .endpoint
+        .set_server_config(Some(Arc::new(server_config)));
+
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    info!("resuming session");
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    assert_matches!(pair.client_streams(client_ch).open(Dir::Uni), None);
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    let mut available = false;
+    while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+        available |= matches!(
+            event,
+            Event::Stream(StreamEvent::Available { dir: Dir::Uni })
+        );
+    }
+    assert!(available, "the raised stream limit must be signalled");
+    assert!(pair.client_streams(client_ch).open(Dir::Uni).is_some());
+}
+
+#[test]
+fn zero_rtt_rejection_signals_stream_availability() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_uni_streams(1u32.into());
+    let transport = Arc::new(transport);
+    server_config.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_config);
+    let config = client_config();
+
+    // Establish a connection, remembering a unidirectional stream limit of 1
+    let client_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    // A server with fresh TLS state cannot resume the session, so it rejects 0-RTT
+    let mut server_config = ServerConfig::with_crypto(Arc::new(server_crypto()));
+    server_config.transport = transport;
+    pair.server
+        .endpoint
+        .set_server_config(Some(Arc::new(server_config)));
+
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    info!("resuming session");
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    assert!(pair.client_streams(client_ch).open(Dir::Uni).is_some());
+    assert_matches!(pair.client_streams(client_ch).open(Dir::Uni), None);
+    pair.drive();
+    assert!(!pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    // The rejection discarded the 0-RTT stream, so a stream may be opened again
+    let mut available = false;
+    while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+        available |= matches!(
+            event,
+            Event::Stream(StreamEvent::Available { dir: Dir::Uni })
+        );
+    }
+    assert!(available, "the released stream budget must be signalled");
+    assert!(pair.client_streams(client_ch).open(Dir::Uni).is_some());
+}
+
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
     // caller sets the server limit to 4000 bytes
     // the client writes 8000 bytes
@@ -5581,4 +5679,60 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.spurious_congestion_events, 1);
+}
+
+#[test]
+fn stream_budget_signalled_when_transport_parameters_arrive() {
+    let _guard = subscribe();
+    let server_config =
+        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec!["h3".into()])));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    let _client_ch = pair.begin_connect(client_config_with_split_client_hello());
+    // Pacing may hold back the second datagram; advance time until both have been sent.
+    for _ in 0..10 {
+        pair.drive_client();
+        if pair.server.inbound.len() >= 2 {
+            break;
+        }
+        if let Some(t) = pair.client.next_wakeup() {
+            pair.time = pair.time.max(t);
+        }
+    }
+    assert!(
+        pair.server.inbound.len() >= 2,
+        "ClientHello should span two datagrams"
+    );
+    // Deliver only the first half of the ClientHello.
+    let rest = pair.server.inbound.split_off(1);
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    // The client's transport parameters are still unknown, so there is no stream budget yet. A
+    // server sending 0.5-RTT data (e.g. HTTP/3 SETTINGS) may already be waiting to open one.
+    assert_matches!(pair.server_streams(server_ch).open(Dir::Uni), None);
+
+    pair.server.inbound.extend(rest);
+    pair.drive_server();
+    let mut available = false;
+    while let Some(event) = pair.server_conn_mut(server_ch).poll() {
+        available |= matches!(
+            event,
+            Event::Stream(StreamEvent::Available { dir: Dir::Uni })
+        );
+    }
+    assert!(available, "the raised stream limit must be signalled");
+    assert!(pair.server_streams(server_ch).open(Dir::Uni).is_some());
+    // The refused open was never reported, and the limit has since risen, so no STREAMS_BLOCKED.
+    pair.drive();
+    let frames = pair.server_conn_mut(server_ch).stats().frame_tx;
+    assert_eq!(frames.streams_blocked_uni, 0);
+}
+
+/// Pad a client's ALPN list so that its ClientHello spans two datagrams, as post-quantum key
+/// shares make browsers' ClientHellos do. The server must accept the final protocol, `"h3"`.
+fn client_config_with_split_client_hello() -> ClientConfig {
+    let alpn = (0..60)
+        .map(|i| format!("padding-protocol-{i:03}").into_bytes())
+        .chain([b"h3".to_vec()])
+        .collect();
+    ClientConfig::new(Arc::new(client_crypto_with_alpn(alpn)))
 }
