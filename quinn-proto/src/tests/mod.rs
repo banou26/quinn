@@ -1107,6 +1107,104 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
 }
 
+#[test]
+fn zero_rtt_stream_limit_raised() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    server_config.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server_config.clone());
+    let config = client_config();
+
+    // Establish a connection, remembering a unidirectional stream limit of 0
+    let client_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    // Raise the limit, keeping the TLS config so that the session can be resumed
+    server_config.transport = Arc::new(TransportConfig::default());
+    pair.server
+        .endpoint
+        .set_server_config(Some(Arc::new(server_config)));
+
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    info!("resuming session");
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    assert_matches!(pair.client_streams(client_ch).open(Dir::Uni), None);
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    let mut available = false;
+    while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+        available |= matches!(
+            event,
+            Event::Stream(StreamEvent::Available { dir: Dir::Uni })
+        );
+    }
+    assert!(available, "the raised stream limit must be signalled");
+    assert!(pair.client_streams(client_ch).open(Dir::Uni).is_some());
+}
+
+#[test]
+fn zero_rtt_rejection_signals_stream_availability() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_uni_streams(1u32.into());
+    let transport = Arc::new(transport);
+    server_config.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_config);
+    let config = client_config();
+
+    // Establish a connection, remembering a unidirectional stream limit of 1
+    let client_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    // A server with fresh TLS state cannot resume the session, so it rejects 0-RTT
+    let mut server_config = ServerConfig::with_crypto(Arc::new(server_crypto()));
+    server_config.transport = transport;
+    pair.server
+        .endpoint
+        .set_server_config(Some(Arc::new(server_config)));
+
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    info!("resuming session");
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    assert!(pair.client_streams(client_ch).open(Dir::Uni).is_some());
+    assert_matches!(pair.client_streams(client_ch).open(Dir::Uni), None);
+    pair.drive();
+    assert!(!pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    // The rejection discarded the 0-RTT stream, so a stream may be opened again
+    let mut available = false;
+    while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+        available |= matches!(
+            event,
+            Event::Stream(StreamEvent::Available { dir: Dir::Uni })
+        );
+    }
+    assert!(available, "the released stream budget must be signalled");
+    assert!(pair.client_streams(client_ch).open(Dir::Uni).is_some());
+}
+
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
     // caller sets the server limit to 4000 bytes
     // the client writes 8000 bytes
